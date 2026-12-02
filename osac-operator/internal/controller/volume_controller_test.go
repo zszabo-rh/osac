@@ -630,7 +630,8 @@ var _ = Describe("VolumeReconciler", func() {
 			Metadata: privatev1.Metadata_builder{Tenant: "system", Name: "acme--vast-east"}.Build(),
 			Type:     privatev1.SecretType_SECRET_TYPE_OPAQUE,
 		}}}
-		reconciler.TiersClient = &preparationTestTiers{items: []*privatev1.StorageTier{tier}}
+		tiers := &preparationTestTiers{items: []*privatev1.StorageTier{tier}}
+		reconciler.TiersClient = tiers
 		reconciler.BackendsClient = &preparationTestBackends{
 			items: map[string]*privatev1.StorageBackend{
 				"backend-a": endpointOnlyVASTBackend("backend-a", "vast-east"),
@@ -638,7 +639,8 @@ var _ = Describe("VolumeReconciler", func() {
 			calls: make(map[string]int),
 		}
 		reconciler.SecretsClient = secrets
-		reconciler.VendorProvisioners = VendorProvisionerRegistry{"vast": mockProv}
+		routeProvider := &routeValidatingTestProvisioner{VendorProvisioner: mockProv}
+		reconciler.VendorProvisioners = VendorProvisionerRegistry{"vast": routeProvider}
 		mockProv.UseCreateResponse = true
 		mockProv.CreateResponse = VendorCreateVolumeResponse{VendorVolumeID: "vast-nfs-volume-1", Protocol: "NFS"}
 
@@ -673,8 +675,24 @@ var _ = Describe("VolumeReconciler", func() {
 		Expect(k8sClient.Delete(testCtx, updated)).To(Succeed())
 		// First delete pass records Deleting; the next pass calls the vendor.
 		reconcileCurrent()
+		lookups := len(tiers.listCalls)
+		routeProvider.routeErr = ErrVendorCSITrustUnavailable
+		Expect(reconcileCurrent().RequeueAfter).To(Equal(vastNFSRetryInterval))
+		Expect(tiers.listCalls).To(HaveLen(lookups))
+		Expect(mockProv.DeleteCallCount()).To(BeZero())
+		routeProvider.routeErr = nil
+		// Trust can disappear again between the route check and the dial.
+		mockProv.DeleteErr = ErrVendorCSITrustUnavailable
+		Expect(reconcileCurrent().RequeueAfter).To(Equal(vastNFSRetryInterval))
+		Expect(k8sClient.Get(testCtx, types.NamespacedName{Name: vol.Name, Namespace: vol.Namespace}, updated)).To(Succeed())
+		Expect(updated.Finalizers).To(ContainElement(osacVolumeFinalizer))
+		condition = apimeta.FindStatusCondition(updated.Status.Conditions, string(osacv1alpha1.VolumeConditionVendorProvisioned))
+		Expect(condition).NotTo(BeNil())
+		Expect(condition.Reason).To(Equal("VendorControllerTrustUnavailable"))
+
+		mockProv.DeleteErr = nil
 		reconcileCurrent()
-		Expect(mockProv.DeleteCallCount()).To(Equal(int64(1)))
+		Expect(mockProv.DeleteCallCount()).To(Equal(int64(2)))
 		Expect(mockProv.LastDeleteReq.VendorVolumeID).To(Equal("vast-nfs-volume-1"))
 		Expect(mockProv.LastDeleteReq.VASTNFSConfig).NotTo(BeNil())
 		Expect(mockProv.LastDeleteReq.VASTNFSConfig.StorageTenant).To(Equal("acme-on-vast"))
@@ -698,7 +716,8 @@ var _ = Describe("VolumeReconciler", func() {
 				},
 			}.Build(),
 		}.Build()
-		reconciler.TiersClient = &preparationTestTiers{items: []*privatev1.StorageTier{tier}}
+		tiers := &preparationTestTiers{items: []*privatev1.StorageTier{tier}}
+		reconciler.TiersClient = tiers
 		reconciler.BackendsClient = &preparationTestBackends{
 			items: map[string]*privatev1.StorageBackend{
 				"backend-a": endpointOnlyVASTBackend("backend-a", "vast-east"),
@@ -732,6 +751,32 @@ var _ = Describe("VolumeReconciler", func() {
 		Expect(condition.Reason).To(Equal("VendorControllerNotConfigured"))
 		Expect(vastNFSCreateMayHaveReachedVendor(updated)).To(BeFalse())
 		Expect(mockProv.CreateCallCount()).To(BeZero())
+
+		routeProvider.routeErr = ErrVendorCSITrustUnavailable
+		Expect(reconcileCurrent().RequeueAfter).To(Equal(vastNFSRetryInterval))
+		Expect(k8sClient.Get(testCtx, types.NamespacedName{Name: vol.Name, Namespace: vol.Namespace}, updated)).To(Succeed())
+		condition = apimeta.FindStatusCondition(updated.Status.Conditions, string(osacv1alpha1.VolumeConditionVendorProvisioned))
+		Expect(condition).NotTo(BeNil())
+		Expect(condition.Reason).To(Equal("VendorControllerTrustUnavailable"))
+		Expect(vastNFSCreateMayHaveReachedVendor(updated)).To(BeFalse())
+		Expect(mockProv.CreateCallCount()).To(BeZero())
+		Expect(tiers.listCalls).To(BeEmpty(), "local route and trust errors should skip credential resolution")
+
+		routeProvider.routeErr = nil
+		tiers.listErr = grpcstatus.Error(codes.Unavailable, "preparation lookup unavailable")
+		Expect(reconcileCurrent().RequeueAfter).To(Equal(vastNFSRetryInterval))
+		Expect(k8sClient.Get(testCtx, types.NamespacedName{Name: vol.Name, Namespace: vol.Namespace}, updated)).To(Succeed())
+		Expect(apimeta.FindStatusCondition(updated.Status.Conditions,
+			string(osacv1alpha1.VolumeConditionVendorProvisioned))).To(BeNil())
+		Expect(apimeta.FindStatusCondition(updated.Status.Conditions,
+			string(osacv1alpha1.VolumeConditionVASTNFSPreparationReady))).NotTo(BeNil())
+
+		routeProvider.routeErr = ErrVendorCSITrustUnavailable
+		Expect(reconcileCurrent().RequeueAfter).To(Equal(vastNFSRetryInterval))
+		Expect(k8sClient.Get(testCtx, types.NamespacedName{Name: vol.Name, Namespace: vol.Namespace}, updated)).To(Succeed())
+		Expect(apimeta.FindStatusCondition(updated.Status.Conditions,
+			string(osacv1alpha1.VolumeConditionVASTNFSPreparationReady))).To(BeNil())
+		tiers.listErr = nil
 
 		setVendorProvisionedCondition(&updated.Status.Conditions, metav1.ConditionFalse, "CreateStarted",
 			"VAST NFS create may have started; the operator will retry with the same volume name.")
